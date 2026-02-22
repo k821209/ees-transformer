@@ -28,6 +28,7 @@ data/external_references/TAIR10_gene_descriptions.txt
 
 # ============================================
 # Model weights & training outputs (share via HuggingFace)
+# Upload only: output/ees_v2_run_20260122_180210/best_tissue_model.pt + config.json
 # ============================================
 output/
 analysis/
