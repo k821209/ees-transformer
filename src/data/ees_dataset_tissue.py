@@ -13,6 +13,7 @@ Key features:
 import torch
 from torch.utils.data import Dataset
 import random
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import numpy as np
@@ -138,11 +139,15 @@ class EESDatasetWithTissue(Dataset):
             sample_col = 'Run'
         elif 'sample_id' in tissue_df.columns:
             sample_col = 'sample_id'
+        elif 'cell_id' in tissue_df.columns:
+            sample_col = 'cell_id'
         else:
             sample_col = tissue_df.columns[0]
 
         if 'tissue' in tissue_df.columns:
             tissue_col = 'tissue'
+        elif 'Celltype' in tissue_df.columns:
+            tissue_col = 'Celltype'
         else:
             tissue_col = tissue_df.columns[1]
 
@@ -154,6 +159,10 @@ class EESDatasetWithTissue(Dataset):
 
         self.sentences = []
         self.tissue_labels = []
+        # Retained for study-level hold-out: the source study is encoded in the
+        # id (PB_{cell_type}_{study}_{index}) and appears nowhere else, so
+        # dropping it here is what made LOSO impossible to express.
+        self.sample_ids = []
 
         with open(sentences_file, 'r') as f_sent, open(sample_ids_file, 'r') as f_ids:
             for sentence_line, id_line in zip(f_sent, f_ids):
@@ -174,8 +183,14 @@ class EESDatasetWithTissue(Dataset):
 
                 self.sentences.append(tokens)
                 self.tissue_labels.append(tissue_id)
+                self.sample_ids.append(sample_id)
 
         print(f"  Loaded {len(self.sentences)} samples with tissue labels")
+
+        # Tokens past the model input are members of the set the model is not
+        # shown this epoch. They travel with the sample as targets, padded to a
+        # fixed width so the default collate can stack them.
+        self.max_extra = max(0, max((len(s) for s in self.sentences), default=0) - max_length)
 
         # Statistics
         lengths = [len(s) for s in self.sentences]
@@ -202,8 +217,12 @@ class EESDatasetWithTissue(Dataset):
         if self.shuffle_tokens:
             random.shuffle(tokens)
 
-        # Truncate if needed
+        # Truncate if needed, keeping what falls outside the window: those
+        # tokens are part of this pseudo-bulk's set, so they belong in the
+        # answer rather than among the negatives.
+        overflow = []
         if len(tokens) > self.max_length:
+            overflow = tokens[self.max_length:]
             tokens = tokens[:self.max_length]
 
         # Convert to IDs
@@ -219,10 +238,14 @@ class EESDatasetWithTissue(Dataset):
         labels = labels + [-100] * padding_length
         attention_mask = [1] * seq_len + [0] * padding_length
 
+        extra = self.tokenizer.encode(overflow)[: self.max_extra] if overflow else []
+        extra_ids = extra + [-1] * (self.max_extra - len(extra))
+
         return {
             'input_ids': torch.tensor(input_ids, dtype=torch.long),
             'attention_mask': torch.tensor(attention_mask, dtype=torch.long),
             'labels': torch.tensor(labels, dtype=torch.long),
+            'extra_ids': torch.tensor(extra_ids, dtype=torch.long),
             'tissue_label': torch.tensor(tissue_label, dtype=torch.long)
         }
 
@@ -240,8 +263,15 @@ class EESDatasetWithTissue(Dataset):
         input_ids = token_ids.copy()
         labels = [-100] * len(token_ids)  # -100 = ignore in loss
 
-        # Select tokens for masking
-        num_to_mask = max(1, int(len(token_ids) * self.mask_ratio))
+        # Select tokens for masking. max(1, ...) would mask a token even at
+        # mask_ratio=0, which is how inference runs whose stated setting was
+        # "no masking" ended up hiding one token per sample; the floor applies
+        # only when masking is actually requested.
+        num_to_mask = int(len(token_ids) * self.mask_ratio)
+        if self.mask_ratio > 0:
+            num_to_mask = max(1, num_to_mask)
+        if num_to_mask == 0:
+            return input_ids, labels
         mask_indices = random.sample(range(len(token_ids)), num_to_mask)
 
         for idx in mask_indices:
@@ -311,6 +341,85 @@ class EESDatasetWithTissueContrastive(EESDatasetWithTissue):
         return result
 
 
+# PB_{cell_type}_{STUDY}_{index}. The cell type may itself contain
+# underscores, so the study is anchored from the right: three capitals, digits,
+# and an optional _1/_2 suffix for the two halves of CRA002977. Verified to
+# match all 181,660 ids in the corpus.
+_STUDY_RE = re.compile(r"^PB_.+_([A-Z]{3}\d+(?:_\d+)?)_\d+$")
+
+
+def _random_split(dataset, train_split, val_split, seed):
+    """The original 80/10/10 random split over pseudo-bulks, bit for bit.
+
+    Same generator, same seed, same [train, val, test] length list, so the
+    indices are identical to every run made before LOSO existed.
+    """
+    total = len(dataset)
+    n_train = int(total * train_split)
+    n_val = int(total * val_split)
+    n_test = total - n_train - n_val
+    generator = torch.Generator().manual_seed(seed)
+    return torch.utils.data.random_split(
+        dataset, [n_train, n_val, n_test], generator=generator)
+
+
+def study_of(sample_id: str) -> str:
+    """Source study of a pseudo-bulk id, or '' when the id does not parse."""
+    m = _STUDY_RE.match(sample_id)
+    return m.group(1) if m else ""
+
+
+def _study_split(dataset, holdout_study, val_split, seed):
+    """Held-out study becomes the whole test set; the rest splits train/val.
+
+    Validation is drawn from the TRAINING studies, not from the held-out one:
+    checkpoint selection must not see the study being tested, or the number
+    stops being a hold-out. Every pseudo-bulk of the held-out study is scored,
+    since none of them was available at any point in training.
+    """
+    studies = [study_of(sid) for sid in dataset.sample_ids]
+    unparsed = studies.count("")
+    if unparsed:
+        raise ValueError(
+            f"{unparsed} sample ids do not carry a study; refusing to split "
+            f"by study when the assignment would be silently wrong")
+
+    present = sorted(set(studies))
+    if holdout_study not in present:
+        raise ValueError(
+            f"holdout_study={holdout_study!r} is not in the corpus. "
+            f"Available: {', '.join(present)}")
+
+    test_idx = [i for i, s in enumerate(studies) if s == holdout_study]
+    keep_idx = [i for i, s in enumerate(studies) if s != holdout_study]
+
+    # The held-out classes are the ones this fold cannot be scored on. Report
+    # them rather than letting the accuracy quietly average over classes the
+    # model was never shown.
+    train_labels = {dataset.tissue_labels[i] for i in keep_idx}
+    test_labels = {dataset.tissue_labels[i] for i in test_idx}
+    missing = sorted(test_labels - train_labels)
+
+    g = torch.Generator().manual_seed(seed)
+    perm = torch.randperm(len(keep_idx), generator=g).tolist()
+    n_val = int(len(keep_idx) * val_split)
+    val_sel = [keep_idx[p] for p in perm[:n_val]]
+    train_sel = [keep_idx[p] for p in perm[n_val:]]
+
+    print(f"LOSO hold-out study: {holdout_study}")
+    print(f"  train={len(train_sel)}  val={len(val_sel)}  "
+          f"test(held-out study)={len(test_idx)}")
+    print(f"  classes in training: {len(train_labels)}, in held-out: "
+          f"{len(test_labels)}")
+    if missing:
+        print(f"  WARNING: {len(missing)} class(es) appear ONLY in the held-out "
+              f"study (label ids {missing}); the fold cannot score them and the "
+              f"accuracy is over the surviving subset")
+
+    Subset = torch.utils.data.Subset
+    return Subset(dataset, train_sel), Subset(dataset, val_sel), Subset(dataset, test_idx)
+
+
 def create_ees_tissue_dataloaders(
     sentences_file: str,
     sample_ids_file: str,
@@ -320,11 +429,15 @@ def create_ees_tissue_dataloaders(
     batch_size: int = 8,
     max_length: int = 2048,
     mask_ratio: float = 0.15,
+    mask_prob: float = 0.8,
+    random_prob: float = 0.1,
     num_workers: int = 4,
     train_split: float = 0.8,
     val_split: float = 0.1,
     use_contrastive: bool = False,
-    seed: int = 42
+    seed: int = 42,
+    distributed: bool = False,
+    holdout_study: Optional[str] = None
 ) -> Tuple:
     """
     Create train/val/test dataloaders for EES with tissue labels.
@@ -335,7 +448,7 @@ def create_ees_tissue_dataloaders(
         tissue_file: Path to tissue CSV file
         vocab_file: Path to token vocabulary file
         tissue_vocab_file: Path to tissue vocabulary file
-        batch_size: Batch size
+        batch_size: Batch size (per GPU when distributed)
         max_length: Maximum sequence length
         mask_ratio: Fraction of tokens to mask
         num_workers: Number of dataloader workers
@@ -343,9 +456,11 @@ def create_ees_tissue_dataloaders(
         val_split: Fraction for validation
         use_contrastive: Whether to use contrastive learning dataset
         seed: Random seed
+        distributed: Whether to use DistributedSampler for DDP training
 
     Returns:
-        Tuple of (train_loader, val_loader, test_loader, tokenizer)
+        Tuple of (train_loader, val_loader, test_loader, tokenizer, train_sampler)
+        train_sampler is None when distributed=False
     """
     # Load tokenizer
     tokenizer = EESTokenizerWithTissue(vocab_file, tissue_vocab_file)
@@ -358,33 +473,48 @@ def create_ees_tissue_dataloaders(
         tissue_file=tissue_file,
         tokenizer=tokenizer,
         max_length=max_length,
-        mask_ratio=mask_ratio
+        mask_ratio=mask_ratio,
+        mask_prob=mask_prob,
+        random_prob=random_prob
     )
 
-    # Split dataset
+    # Split dataset. With holdout_study set the split is by source study
+    # (LOSO); otherwise it is the original random split, unchanged, so the
+    # published run stays reproducible.
+    if holdout_study:
+        train_dataset, val_dataset, test_dataset = _study_split(
+            full_dataset, holdout_study, val_split, seed)
+        train_size, val_size, test_size = (
+            len(train_dataset), len(val_dataset), len(test_dataset))
+    else:
+        train_dataset, val_dataset, test_dataset = _random_split(
+            full_dataset, train_split, val_split, seed)
+        train_size, val_size, test_size = (
+            len(train_dataset), len(val_dataset), len(test_dataset))
+
     total_size = len(full_dataset)
-    train_size = int(total_size * train_split)
-    val_size = int(total_size * val_split)
-    test_size = total_size - train_size - val_size
-
-    # Set seed for reproducible splits
-    generator = torch.Generator().manual_seed(seed)
-    train_dataset, val_dataset, test_dataset = torch.utils.data.random_split(
-        full_dataset,
-        [train_size, val_size, test_size],
-        generator=generator
-    )
-
     print(f"Dataset splits: train={train_size}, val={val_size}, test={test_size}")
 
     # Create dataloaders
-    train_loader = torch.utils.data.DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=True
-    )
+    train_sampler = None
+    if distributed:
+        from torch.utils.data.distributed import DistributedSampler
+        train_sampler = DistributedSampler(train_dataset, shuffle=True)
+        train_loader = torch.utils.data.DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            sampler=train_sampler,
+            num_workers=num_workers,
+            pin_memory=True
+        )
+    else:
+        train_loader = torch.utils.data.DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=True
+        )
 
     val_loader = torch.utils.data.DataLoader(
         val_dataset,
@@ -402,4 +532,4 @@ def create_ees_tissue_dataloaders(
         pin_memory=True
     )
 
-    return train_loader, val_loader, test_loader, tokenizer
+    return train_loader, val_loader, test_loader, tokenizer, train_sampler

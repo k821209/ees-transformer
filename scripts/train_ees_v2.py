@@ -2,6 +2,31 @@
 """
 Training script for EES Transformer V2 with Dual-Path Architecture.
 
+Supports both single-GPU and multi-GPU (DDP) training.
+
+Single-GPU:
+    python scripts/train_ees_v2.py \
+        --sentences_file data/ees_sentences.txt \
+        --sample_ids_file data/ees_cell_ids.txt \
+        --tissue_file data/cell_metadata.csv \
+        --vocab_file data/ees_vocab.txt \
+        --tissue_vocab_file data/celltype_vocab.txt \
+        --output_dir ./output \
+        --model_size large \
+        --batch_size 14
+
+Multi-GPU (DDP via torchrun):
+    CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --nproc_per_node=4 \
+        scripts/train_ees_v2.py \
+        --sentences_file data/ees_sentences.txt \
+        --sample_ids_file data/ees_cell_ids.txt \
+        --tissue_file data/cell_metadata.csv \
+        --vocab_file data/ees_vocab.txt \
+        --tissue_vocab_file data/celltype_vocab.txt \
+        --output_dir ./output \
+        --model_size large \
+        --batch_size 14
+
 Key differences from V1 (train_ees_tissue_conditioned.py):
 - Uses EESTransformerV2 with separate branches for tissue classification and MLM
 - Tissue classifier NEVER sees tissue embedding (fixes circular evaluation issue)
@@ -18,18 +43,6 @@ Architecture:
            ↓                           ↓
     Predict Tissue               MLM Head
     (from genes only!)           (tissue-conditioned)
-
-Usage:
-    python scripts/train_ees_v2.py \
-        --sentences_file data/ees_sentences.txt \
-        --sample_ids_file data/ees_sample_ids.txt \
-        --tissue_file data/japonica_bulk_tissue.csv \
-        --vocab_file data/ees_vocab_bulk.txt \
-        --tissue_vocab_file data/tissue_vocab.txt \
-        --output_dir ./output \
-        --model_size large \
-        --batch_size 4 \
-        --num_epochs 100
 """
 
 import argparse
@@ -44,12 +57,15 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.distributed as dist
 from torch.amp import autocast
-from torch.cuda.amp import GradScaler
+from torch.amp import GradScaler
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from src.model.set_completion import set_recall_at_m
 from src.model.ees_transformer_v2 import (
     create_ees_v2_model,
     nt_xent_loss,
@@ -70,6 +86,35 @@ def set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
+def setup_ddp():
+    """Initialize DDP if launched via torchrun.
+
+    Returns:
+        local_rank: GPU index for this process (-1 if not distributed)
+        rank: Global rank (0 if not distributed)
+        world_size: Total number of processes (1 if not distributed)
+    """
+    local_rank = int(os.environ.get('LOCAL_RANK', -1))
+    if local_rank >= 0:
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(
+            backend='nccl',
+            device_id=torch.device(f'cuda:{local_rank}'),
+        )
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+    else:
+        rank = 0
+        world_size = 1
+    return local_rank, rank, world_size
+
+
+def cleanup_ddp():
+    """Cleanup DDP process group."""
+    if dist.is_initialized():
+        dist.destroy_process_group()
+
+
 def train_epoch(
     model: nn.Module,
     train_loader,
@@ -83,7 +128,10 @@ def train_epoch(
     tissue_weight: float,
     contrastive_weight: float,
     log_steps: int,
-    epoch: int
+    epoch: int,
+    is_main: bool = True,
+    set_completion: bool = False,
+    set_pos_weight: float = 100.0
 ):
     """Train for one epoch with V2 dual-path model."""
     model.train()
@@ -115,17 +163,21 @@ def train_epoch(
                     attention_mask=attention_mask_1,
                     labels=labels_1,
                     tissue_labels=tissue_labels,
-                    return_contrastive=True
+                    return_contrastive=True,
+                    set_completion=set_completion,
+                    set_pos_weight=set_pos_weight
                 )
                 outputs_2 = model(
                     input_ids=input_ids_2,
                     attention_mask=attention_mask_2,
                     labels=labels_2,
                     tissue_labels=tissue_labels,
-                    return_contrastive=True
+                    return_contrastive=True,
+                    set_completion=set_completion,
+                    set_pos_weight=set_pos_weight
                 )
 
-                # Losses (use .mean() for DataParallel compatibility)
+                # Losses
                 mlm_loss = (outputs_1['mlm_loss'].mean() + outputs_2['mlm_loss'].mean()) / 2
                 tissue_loss = (outputs_1['tissue_loss'].mean() + outputs_2['tissue_loss'].mean()) / 2
                 contrastive_loss = nt_xent_loss(
@@ -139,25 +191,31 @@ def train_epoch(
                     contrastive_weight * contrastive_loss
                 )
 
+            outputs = outputs_1
             mlm_logits = outputs_1['mlm_logits']
             tissue_logits = outputs_1['tissue_logits']
             labels = labels_1
+            input_ids = input_ids_1
+            attention_mask = attention_mask_1
         else:
             # Standard training without contrastive
             input_ids = batch['input_ids'].to(device)
             attention_mask = batch['attention_mask'].to(device)
             labels = batch['labels'].to(device)
             tissue_labels = batch['tissue_label'].to(device)
+            extra_ids = batch['extra_ids'].to(device) if 'extra_ids' in batch else None
 
             with autocast('cuda', enabled=use_fp16):
                 outputs = model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     labels=labels,
-                    tissue_labels=tissue_labels
+                    tissue_labels=tissue_labels,
+                    set_completion=set_completion,
+                    set_pos_weight=set_pos_weight,
+                    extra_ids=extra_ids
                 )
 
-                # Use .mean() for DataParallel compatibility
                 mlm_loss = outputs['mlm_loss'].mean()
                 tissue_loss = outputs['tissue_loss'].mean()
                 contrastive_loss = torch.tensor(0.0, device=device)
@@ -189,20 +247,29 @@ def train_epoch(
         if use_contrastive:
             total_contrastive_loss += contrastive_loss.item()
 
-        # MLM accuracy (masked positions only)
-        mask = labels != -100
-        if mask.sum() > 0:
-            mlm_preds = mlm_logits.argmax(dim=-1)
-            total_mlm_correct += (mlm_preds[mask] == labels[mask]).sum().item()
-            total_mlm_total += mask.sum().item()
+        # MLM score. Per-position accuracy measures nothing under the set
+        # objective -- all masked positions emit one distribution and EES
+        # tokens are unique per sentence, so a perfect model still scores
+        # about 1/122. recall@M is the matched metric.
+        if set_completion:
+            r = set_recall_at_m(outputs['set_logits'].float(), input_ids,
+                                labels, attention_mask, extra_ids)
+            total_mlm_correct += r['recall_at_m'] * r['n']
+            total_mlm_total += r['n']
+        else:
+            mask = labels != -100
+            if mask.sum() > 0:
+                mlm_preds = mlm_logits.argmax(dim=-1)
+                total_mlm_correct += (mlm_preds[mask] == labels[mask]).sum().item()
+                total_mlm_total += mask.sum().item()
 
         # Tissue accuracy (FAIR - tissue classifier never sees tissue embedding!)
         tissue_preds = tissue_logits.argmax(dim=-1)
         total_tissue_correct += (tissue_preds == tissue_labels).sum().item()
         total_tissue_total += tissue_labels.size(0)
 
-        # Log progress
-        if (step + 1) % log_steps == 0:
+        # Log progress (only on main process)
+        if is_main and (step + 1) % log_steps == 0:
             avg_loss = total_loss / (step + 1)
             mlm_acc = total_mlm_correct / max(total_mlm_total, 1)
             tissue_acc = total_tissue_correct / max(total_tissue_total, 1)
@@ -224,7 +291,8 @@ def train_epoch(
 
 
 @torch.no_grad()
-def evaluate(model: nn.Module, val_loader, device: str, use_fp16: bool):
+def evaluate(model: nn.Module, val_loader, device: str, use_fp16: bool,
+             set_completion: bool = False, set_pos_weight: float = 100.0):
     """Evaluate on validation set with V2 model."""
     model.eval()
 
@@ -246,6 +314,7 @@ def evaluate(model: nn.Module, val_loader, device: str, use_fp16: bool):
             attention_mask = batch['attention_mask'].to(device)
             labels = batch['labels'].to(device)
         tissue_labels = batch['tissue_label'].to(device)
+        extra_ids = batch['extra_ids'].to(device) if 'extra_ids' in batch else None
 
         with autocast('cuda', enabled=use_fp16):
             # V2: Tissue classifier evaluates WITHOUT tissue input (always fair)
@@ -253,19 +322,27 @@ def evaluate(model: nn.Module, val_loader, device: str, use_fp16: bool):
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 labels=labels,
-                tissue_labels=tissue_labels  # Only used for MLM conditioning
+                tissue_labels=tissue_labels,  # Only used for MLM conditioning
+                set_completion=set_completion,
+                set_pos_weight=set_pos_weight,
+                extra_ids=extra_ids
             )
 
-        # Use .mean() for DataParallel compatibility
         total_mlm_loss += outputs['mlm_loss'].mean().item()
         total_tissue_loss += outputs['tissue_loss'].mean().item()
 
-        # MLM accuracy
-        mask = labels != -100
-        if mask.sum() > 0:
-            mlm_preds = outputs['mlm_logits'].argmax(dim=-1)
-            total_mlm_correct += (mlm_preds[mask] == labels[mask]).sum().item()
-            total_mlm_total += mask.sum().item()
+        # MLM score -- recall@M under the set objective, see train_epoch
+        if set_completion:
+            r = set_recall_at_m(outputs['set_logits'].float(), input_ids,
+                                labels, attention_mask, extra_ids)
+            total_mlm_correct += r['recall_at_m'] * r['n']
+            total_mlm_total += r['n']
+        else:
+            mask = labels != -100
+            if mask.sum() > 0:
+                mlm_preds = outputs['mlm_logits'].argmax(dim=-1)
+                total_mlm_correct += (mlm_preds[mask] == labels[mask]).sum().item()
+                total_mlm_total += mask.sum().item()
 
         # Tissue accuracy (FAIR in V2 - classifier never sees tissue!)
         tissue_preds = outputs['tissue_logits'].argmax(dim=-1)
@@ -311,7 +388,7 @@ def main():
     parser.add_argument('--mlm_weight', type=float, default=0.6,
                         help='Weight for MLM loss (default: 0.6)')
     parser.add_argument('--tissue_weight', type=float, default=0.3,
-                        help='Weight for tissue classification loss (default: 0.3, increased from V1)')
+                        help='Weight for tissue classification loss (default: 0.3)')
     parser.add_argument('--contrastive_weight', type=float, default=0.1,
                         help='Weight for contrastive loss (default: 0.1)')
     parser.add_argument('--use_contrastive', action='store_true')
@@ -322,26 +399,51 @@ def main():
     parser.add_argument('--log_steps', type=int, default=50)
     parser.add_argument('--save_epochs', type=int, default=5)
     parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--holdout_study', type=str, default=None,
+                        help='Leave-one-study-out: name of the source study to '
+                             'hold out entirely. Its pseudo-bulks become the '
+                             'test set and none of them is seen in training or '
+                             'validation. Omit for the original random split.')
+    parser.add_argument('--set_completion', action='store_true',
+                        help='Score the MLM branch as set completion rather than '
+                             'per-position prediction. Forces mask_prob=1.0 and '
+                             'random_prob=0.0: BERT\'s keep-original path leaves the '
+                             'answer in the input, and under this objective it would '
+                             'also delete that answer from its own loss.')
+    parser.add_argument('--set_pos_weight', type=float, default=3390.0,
+                        help='Positive class weight for the set-completion BCE. Roughly '
+                             '150 positives against 62,000 negatives, so this is a real '
+                             'hyperparameter and needs a sweep against recall@M, not a '
+                             'derived constant.')
     parser.add_argument('--resume', type=str, default=None)
 
     args = parser.parse_args()
 
-    # Set seed
-    set_seed(args.seed)
+    # DDP setup (auto-detects torchrun via LOCAL_RANK env var)
+    local_rank, rank, world_size = setup_ddp()
+    is_distributed = local_rank >= 0
+    is_main = rank == 0
 
-    # Create output directory with timestamp
+    # Set seed (offset by rank for diverse data augmentation across GPUs)
+    set_seed(args.seed + rank)
+
+    # Create output directory with timestamp (only on main process)
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     output_dir = Path(args.output_dir) / f'ees_v2_run_{timestamp}'
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if is_main:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    if is_distributed:
+        dist.barrier()  # Wait for main to create directory
 
-    # Setup logging
+    # Setup logging (only main process writes)
     log_file = output_dir / 'training.log'
     csv_log_file = output_dir / 'training_log.csv'
 
     def log(msg):
-        print(msg)
-        with open(log_file, 'a') as f:
-            f.write(msg + '\n')
+        if is_main:
+            print(msg)
+            with open(log_file, 'a') as f:
+                f.write(msg + '\n')
 
     log("=" * 70)
     log("EES Transformer V2: Dual-Path Architecture")
@@ -355,15 +457,20 @@ def main():
     log(f"Arguments: {vars(args)}")
 
     # Device
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    log(f"Device: {device}")
-    if device == 'cuda':
-        log(f"GPU: {torch.cuda.get_device_name(0)}")
-        log(f"GPU count: {torch.cuda.device_count()}")
+    if is_distributed:
+        device = f'cuda:{local_rank}'
+        log(f"DDP: rank={rank}, world_size={world_size}, local_rank={local_rank}")
+        log(f"Device: {device} ({torch.cuda.get_device_name(local_rank)})")
+    else:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        log(f"Device: {device}")
+        if device == 'cuda':
+            log(f"GPU: {torch.cuda.get_device_name(0)}")
+            log(f"GPU count: {torch.cuda.device_count()}")
 
     # Create dataloaders
     log("Creating dataloaders...")
-    train_loader, val_loader, test_loader, tokenizer = create_ees_tissue_dataloaders(
+    train_loader, val_loader, test_loader, tokenizer, train_sampler = create_ees_tissue_dataloaders(
         sentences_file=args.sentences_file,
         sample_ids_file=args.sample_ids_file,
         tissue_file=args.tissue_file,
@@ -371,10 +478,14 @@ def main():
         tissue_vocab_file=args.tissue_vocab_file,
         batch_size=args.batch_size,
         max_length=args.max_length,
+        mask_prob=1.0 if args.set_completion else 0.8,
+        random_prob=0.0 if args.set_completion else 0.1,
         mask_ratio=args.mask_ratio,
         num_workers=args.num_workers,
         use_contrastive=args.use_contrastive,
-        seed=args.seed
+        seed=args.seed,
+        distributed=is_distributed,
+        holdout_study=args.holdout_study
     )
 
     log(f"Vocabulary size: {tokenizer.vocab_size}")
@@ -382,6 +493,9 @@ def main():
     log(f"Train batches: {len(train_loader)}")
     log(f"Val batches: {len(val_loader)}")
     log(f"Test batches: {len(test_loader)}")
+    if is_distributed:
+        log(f"Effective batch size: {args.batch_size * world_size} "
+            f"({args.batch_size} x {world_size} GPUs)")
 
     # Create V2 model
     log(f"\nCreating {args.model_size} V2 DUAL-PATH model...")
@@ -399,12 +513,14 @@ def main():
     log(f"  - Tissue branch: {model.config.num_tissue_layers} layers")
     log(f"  - MLM branch: {model.config.num_mlm_layers} layers")
 
-    # Multi-GPU
-    if torch.cuda.device_count() > 1:
-        log(f"Using {torch.cuda.device_count()} GPUs")
-        model = nn.DataParallel(model)
-
+    # Move to device and wrap with DDP
     model = model.to(device)
+    if is_distributed:
+        model = DDP(model, device_ids=[local_rank], find_unused_parameters=True)
+        log(f"Wrapped model with DistributedDataParallel")
+    elif torch.cuda.device_count() > 1:
+        log(f"WARNING: Multiple GPUs detected but not using DDP. "
+            f"Use torchrun for multi-GPU training.")
 
     # Optimizer and scheduler
     optimizer = torch.optim.AdamW(
@@ -421,7 +537,7 @@ def main():
         pct_start=args.warmup_steps / total_steps
     )
 
-    scaler = GradScaler(enabled=not args.no_fp16)
+    scaler = GradScaler('cuda', enabled=not args.no_fp16)
     use_fp16 = not args.no_fp16
 
     # Resume if specified
@@ -432,10 +548,8 @@ def main():
     if args.resume:
         log(f"Resuming from {args.resume}")
         checkpoint = torch.load(args.resume, map_location=device)
-        if hasattr(model, 'module'):
-            model.module.load_state_dict(checkpoint['model_state_dict'])
-        else:
-            model.load_state_dict(checkpoint['model_state_dict'])
+        model_to_load = model.module if hasattr(model, 'module') else model
+        model_to_load.load_state_dict(checkpoint['model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch'] + 1
@@ -443,13 +557,14 @@ def main():
         best_tissue_acc = checkpoint.get('best_tissue_acc', 0.0)
 
     # Initialize CSV log
-    with open(csv_log_file, 'w', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            'epoch', 'train_loss', 'train_mlm_loss', 'train_tissue_loss',
-            'train_mlm_acc', 'train_tissue_acc',
-            'val_mlm_loss', 'val_tissue_loss', 'val_mlm_acc', 'val_tissue_acc'
-        ])
+    if is_main:
+        with open(csv_log_file, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                'epoch', 'train_loss', 'train_mlm_loss', 'train_tissue_loss',
+                'train_mlm_acc', 'train_tissue_acc',
+                'val_mlm_loss', 'val_tissue_loss', 'val_mlm_acc', 'val_tissue_acc'
+            ])
 
     # Training loop
     log("\nStarting training...")
@@ -460,6 +575,10 @@ def main():
     log("=" * 70)
 
     for epoch in range(start_epoch, args.num_epochs):
+        # Set epoch for DistributedSampler (ensures proper shuffling each epoch)
+        if train_sampler is not None:
+            train_sampler.set_epoch(epoch)
+
         log(f"\n{'='*60}")
         log(f"Epoch {epoch+1}/{args.num_epochs}")
         log(f"{'='*60}")
@@ -478,7 +597,10 @@ def main():
             tissue_weight=args.tissue_weight,
             contrastive_weight=args.contrastive_weight,
             log_steps=args.log_steps,
-            epoch=epoch
+            epoch=epoch,
+            is_main=is_main,
+            set_completion=args.set_completion,
+            set_pos_weight=args.set_pos_weight
         )
 
         log(f"Train Loss: {train_stats['loss']:.4f}")
@@ -489,149 +611,178 @@ def main():
         log(f"Train MLM Accuracy: {train_stats['mlm_accuracy']:.4f}")
         log(f"Train Tissue Accuracy (FAIR): {train_stats['tissue_accuracy']:.4f}")
 
-        # Validate
-        val_stats = evaluate(model, val_loader, device, use_fp16)
+        # Validate and save (only on main process)
+        if is_main:
+            val_stats = evaluate(model, val_loader, device, use_fp16,
+                                 args.set_completion, args.set_pos_weight)
 
-        log(f"Val MLM Loss: {val_stats['mlm_loss']:.4f}")
-        log(f"Val Tissue Loss: {val_stats['tissue_loss']:.4f}")
-        log(f"Val MLM Accuracy: {val_stats['mlm_accuracy']:.4f}")
-        log(f"Val Tissue Accuracy (FAIR): {val_stats['tissue_accuracy']:.4f}")
+            log(f"Val MLM Loss: {val_stats['mlm_loss']:.4f}")
+            log(f"Val Tissue Loss: {val_stats['tissue_loss']:.4f}")
+            log(f"Val MLM Accuracy: {val_stats['mlm_accuracy']:.4f}")
+            log(f"Val Tissue Accuracy (FAIR): {val_stats['tissue_accuracy']:.4f}")
 
-        # Log to CSV
-        with open(csv_log_file, 'a', newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                epoch + 1,
-                train_stats['loss'], train_stats['mlm_loss'], train_stats['tissue_loss'],
-                train_stats['mlm_accuracy'], train_stats['tissue_accuracy'],
-                val_stats['mlm_loss'], val_stats['tissue_loss'],
-                val_stats['mlm_accuracy'], val_stats['tissue_accuracy']
-            ])
+            # Log to CSV
+            with open(csv_log_file, 'a', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    epoch + 1,
+                    train_stats['loss'], train_stats['mlm_loss'], train_stats['tissue_loss'],
+                    train_stats['mlm_accuracy'], train_stats['tissue_accuracy'],
+                    val_stats['mlm_loss'], val_stats['tissue_loss'],
+                    val_stats['mlm_accuracy'], val_stats['tissue_accuracy']
+                ])
 
-        # Save best model (by combined loss)
-        val_loss = val_stats['mlm_loss'] + val_stats['tissue_loss']
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            save_path = output_dir / 'best_model.pt'
-            state = {
-                'model_state_dict': model.module.state_dict() if hasattr(model, 'module') else model.state_dict(),
-                'config': {
-                    'vocab_size': tokenizer.vocab_size,
-                    'num_tissues': tokenizer.num_tissues,
-                    'model_size': args.model_size,
-                    'model_type': 'v2_dual_path',
-                },
-                'epoch': epoch,
-                'val_mlm_loss': val_stats['mlm_loss'],
-                'val_tissue_loss': val_stats['tissue_loss'],
-                'val_mlm_accuracy': val_stats['mlm_accuracy'],
-                'val_tissue_accuracy': val_stats['tissue_accuracy'],
-            }
-            torch.save(state, save_path)
-            log(f"Saved best model (by loss) to {save_path}")
+            # Save best model.
+            #
+            # Summing the two losses only works while they are on comparable
+            # scales. The set objective is a BCE over 63,121 classes against a
+            # 31-class cross-entropy, so the sum would be one term wearing the
+            # name of two. Select on the metric the objective exists to move;
+            # best_tissue_model.pt keeps its own criterion regardless.
+            if args.set_completion:
+                val_loss = -val_stats['mlm_accuracy']   # recall@M, higher is better
+            else:
+                val_loss = val_stats['mlm_loss'] + val_stats['tissue_loss']
+            model_to_save = model.module if hasattr(model, 'module') else model
 
-        # Also save best tissue accuracy model
-        if val_stats['tissue_accuracy'] > best_tissue_acc:
-            best_tissue_acc = val_stats['tissue_accuracy']
-            save_path = output_dir / 'best_tissue_model.pt'
-            state = {
-                'model_state_dict': model.module.state_dict() if hasattr(model, 'module') else model.state_dict(),
-                'config': {
-                    'vocab_size': tokenizer.vocab_size,
-                    'num_tissues': tokenizer.num_tissues,
-                    'model_size': args.model_size,
-                    'model_type': 'v2_dual_path',
-                },
-                'epoch': epoch,
-                'val_tissue_accuracy': val_stats['tissue_accuracy'],
-            }
-            torch.save(state, save_path)
-            log(f"Saved best tissue model (acc={best_tissue_acc:.4f}) to {save_path}")
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                save_path = output_dir / 'best_model.pt'
+                state = {
+                    'model_state_dict': model_to_save.state_dict(),
+                    'config': {
+                        'vocab_size': tokenizer.vocab_size,
+                        'num_tissues': tokenizer.num_tissues,
+                        'model_size': args.model_size,
+                        'model_type': 'v2_dual_path',
+                    },
+                    'epoch': epoch,
+                    'val_mlm_loss': val_stats['mlm_loss'],
+                    'val_tissue_loss': val_stats['tissue_loss'],
+                    'val_mlm_accuracy': val_stats['mlm_accuracy'],
+                    'val_tissue_accuracy': val_stats['tissue_accuracy'],
+                }
+                torch.save(state, save_path)
+                log(f"Saved best model (by loss) to {save_path}")
 
-        # Save checkpoint periodically
-        if (epoch + 1) % args.save_epochs == 0:
-            save_path = output_dir / f'checkpoint_epoch_{epoch+1}.pt'
-            state = {
-                'model_state_dict': model.module.state_dict() if hasattr(model, 'module') else model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'scheduler_state_dict': scheduler.state_dict(),
-                'epoch': epoch,
-                'best_val_loss': best_val_loss,
-                'best_tissue_acc': best_tissue_acc,
-            }
-            torch.save(state, save_path)
-            log(f"Saved checkpoint to {save_path}")
+            # Also save best tissue accuracy model
+            if val_stats['tissue_accuracy'] > best_tissue_acc:
+                best_tissue_acc = val_stats['tissue_accuracy']
+                save_path = output_dir / 'best_tissue_model.pt'
+                state = {
+                    'model_state_dict': model_to_save.state_dict(),
+                    'config': {
+                        'vocab_size': tokenizer.vocab_size,
+                        'num_tissues': tokenizer.num_tissues,
+                        'model_size': args.model_size,
+                        'model_type': 'v2_dual_path',
+                    },
+                    'epoch': epoch,
+                    'val_tissue_accuracy': val_stats['tissue_accuracy'],
+                }
+                torch.save(state, save_path)
+                log(f"Saved best tissue model (acc={best_tissue_acc:.4f}) to {save_path}")
 
-    # Final evaluation on test set
-    log("\n" + "=" * 70)
-    log("Final Test Evaluation")
-    log("=" * 70)
+            # Save checkpoint periodically
+            if (epoch + 1) % args.save_epochs == 0:
+                save_path = output_dir / f'checkpoint_epoch_{epoch+1}.pt'
+                state = {
+                    'model_state_dict': model_to_save.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'scheduler_state_dict': scheduler.state_dict(),
+                    'epoch': epoch,
+                    'best_val_loss': best_val_loss,
+                    'best_tissue_acc': best_tissue_acc,
+                }
+                torch.save(state, save_path)
+                log(f"Saved checkpoint to {save_path}")
 
-    test_stats = evaluate(model, test_loader, device, use_fp16)
-    log(f"Test MLM Loss: {test_stats['mlm_loss']:.4f}")
-    log(f"Test Tissue Loss: {test_stats['tissue_loss']:.4f}")
-    log(f"Test MLM Accuracy: {test_stats['mlm_accuracy']:.4f}")
-    log(f"Test Tissue Accuracy (FAIR): {test_stats['tissue_accuracy']:.4f}")
+        # Synchronize all processes before next epoch
+        if is_distributed:
+            dist.barrier()
 
-    # Save final model
-    save_path = output_dir / 'final_model.pt'
-    model_to_save = model.module if hasattr(model, 'module') else model
-    state = {
-        'model_state_dict': model_to_save.state_dict(),
-        'config': {
+    # Final evaluation on test set (main process only)
+    if is_main:
+        log("\n" + "=" * 70)
+        log("Final Test Evaluation")
+        log("=" * 70)
+
+        test_stats = evaluate(model, test_loader, device, use_fp16,
+                              args.set_completion, args.set_pos_weight)
+        log(f"Test MLM Loss: {test_stats['mlm_loss']:.4f}")
+        log(f"Test Tissue Loss: {test_stats['tissue_loss']:.4f}")
+        log(f"Test MLM Accuracy: {test_stats['mlm_accuracy']:.4f}")
+        log(f"Test Tissue Accuracy (FAIR): {test_stats['tissue_accuracy']:.4f}")
+
+        # Save final model
+        save_path = output_dir / 'final_model.pt'
+        model_to_save = model.module if hasattr(model, 'module') else model
+        state = {
+            'model_state_dict': model_to_save.state_dict(),
+            'config': {
+                'vocab_size': tokenizer.vocab_size,
+                'num_tissues': tokenizer.num_tissues,
+                'model_size': args.model_size,
+                'model_type': 'v2_dual_path',
+                'num_shared_layers': model_to_save.config.num_shared_layers,
+                'num_tissue_layers': model_to_save.config.num_tissue_layers,
+                'num_mlm_layers': model_to_save.config.num_mlm_layers,
+            },
+            'test_stats': test_stats,
+        }
+        torch.save(state, save_path)
+        log(f"Saved final model to {save_path}")
+
+        # Save config as JSON
+        config_dict = {
             'vocab_size': tokenizer.vocab_size,
             'num_tissues': tokenizer.num_tissues,
             'model_size': args.model_size,
-            'model_type': 'v2_dual_path',
+            'hidden_size': model_to_save.config.hidden_size,
+            'num_attention_heads': model_to_save.config.num_attention_heads,
             'num_shared_layers': model_to_save.config.num_shared_layers,
             'num_tissue_layers': model_to_save.config.num_tissue_layers,
             'num_mlm_layers': model_to_save.config.num_mlm_layers,
-        },
-        'test_stats': test_stats,
-    }
-    torch.save(state, save_path)
-    log(f"Saved final model to {save_path}")
+            'model_type': 'v2_dual_path',
+            'training_args': vars(args),
+            'test_stats': test_stats,
+        }
+        with open(output_dir / 'config.json', 'w') as f:
+            json.dump(config_dict, f, indent=2)
 
-    # Save config as JSON
-    config_dict = {
-        'vocab_size': tokenizer.vocab_size,
-        'num_tissues': tokenizer.num_tissues,
-        'model_size': args.model_size,
-        'hidden_size': model_to_save.config.hidden_size,
-        'num_attention_heads': model_to_save.config.num_attention_heads,
-        'num_shared_layers': model_to_save.config.num_shared_layers,
-        'num_tissue_layers': model_to_save.config.num_tissue_layers,
-        'num_mlm_layers': model_to_save.config.num_mlm_layers,
-        'model_type': 'v2_dual_path',
-        'training_args': vars(args),
-        'test_stats': test_stats,
-    }
-    with open(output_dir / 'config.json', 'w') as f:
-        json.dump(config_dict, f, indent=2)
+        # Save token and tissue mappings for inference
+        with open(output_dir / 'token_to_gene.json', 'w') as f:
+            token_to_gene = {}
+            for token, idx in tokenizer.token2id.items():
+                if token.endswith('_UP') or token.endswith('_DOWN'):
+                    gene = token.rsplit('_', 1)[0]
+                    token_to_gene[str(idx)] = gene
+            json.dump(token_to_gene, f)
 
-    # Save token and tissue mappings for inference
-    with open(output_dir / 'token_to_gene.json', 'w') as f:
-        token_to_gene = {}
-        for token, idx in tokenizer.token2id.items():
-            if token.endswith('_UP') or token.endswith('_DOWN'):
-                gene = token.rsplit('_', 1)[0]
-                token_to_gene[str(idx)] = gene
-        json.dump(token_to_gene, f)
+        with open(output_dir / 'tissue_vocab.json', 'w') as f:
+            json.dump(tokenizer.id2tissue, f)
 
-    with open(output_dir / 'tissue_vocab.json', 'w') as f:
-        json.dump(tokenizer.id2tissue, f)
+        log("\n" + "=" * 70)
+        log("Training complete!")
+        log("=" * 70)
+        if args.set_completion:
+            # selection maximises recall@M, stored negated so "lower is better"
+            # still holds; printing it as a loss would misreport the sign
+            log(f"\nBest validation recall@M: {-best_val_loss:.4f}")
+        else:
+            log(f"\nBest validation loss: {best_val_loss:.4f}")
+        log(f"Best tissue accuracy (FAIR): {best_tissue_acc:.4f}")
+        log(f"\nV2 model key improvements:")
+        log(f"  - Tissue classifier is FAIR (no tissue input)")
+        log(f"  - Generative branch receives the class embedding, but permuting")
+        log(f"    the labels barely moves recall@M: the conditioning is")
+        log(f"    redundant given the visible tokens")
+        log(f"  - Compare tissue accuracy with V1's fair evaluation (27.97%)")
+        log(f"\nTo extract attention for analysis:")
+        log(f"  model.get_attention_matrix(input_ids, attention_mask, branch='tissue')")
 
-    log("\n" + "=" * 70)
-    log("Training complete!")
-    log("=" * 70)
-    log(f"\nBest validation loss: {best_val_loss:.4f}")
-    log(f"Best tissue accuracy (FAIR): {best_tissue_acc:.4f}")
-    log(f"\nV2 model key improvements:")
-    log(f"  - Tissue classifier is FAIR (no tissue input)")
-    log(f"  - MLM is tissue-conditioned (valid design)")
-    log(f"  - Compare tissue accuracy with V1's fair evaluation (27.97%)")
-    log(f"\nTo extract attention for analysis:")
-    log(f"  model.get_attention_matrix(input_ids, attention_mask, branch='tissue')")
+    # Cleanup DDP
+    cleanup_ddp()
 
 
 if __name__ == '__main__':

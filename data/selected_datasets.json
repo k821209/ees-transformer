@@ -1,0 +1,58 @@
+{
+  "threshold": 40,
+  "total_files": 10,
+  "total_cells": 410281,
+  "genes": 53678,
+  "datasets": [
+    {
+      "name": "CRA002977_1",
+      "cells": 10947,
+      "score": 78.3
+    },
+    {
+      "name": "SRP253497",
+      "cells": 7242,
+      "score": 65.0
+    },
+    {
+      "name": "SRP330542",
+      "cells": 22606,
+      "score": 63.4
+    },
+    {
+      "name": "SRP332285",
+      "cells": 16017,
+      "score": 53.5
+    },
+    {
+      "name": "SRP235541",
+      "cells": 27798,
+      "score": 52.7
+    },
+    {
+      "name": "SRP292306",
+      "cells": 5947,
+      "score": 44.8
+    },
+    {
+      "name": "SRP267870",
+      "cells": 209482,
+      "score": 42.3
+    },
+    {
+      "name": "SRP171040",
+      "cells": 33956,
+      "score": 41.6
+    },
+    {
+      "name": "CRA002977_2",
+      "cells": 63034,
+      "score": 40.3
+    },
+    {
+      "name": "SRP173393",
+      "cells": 13252,
+      "score": 39.8
+    }
+  ]
+}

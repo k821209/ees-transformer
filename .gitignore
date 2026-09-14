@@ -1,71 +1,67 @@
-# ============================================
-# Manuscript, results & docs (private until publication)
-# ============================================
-manuscript/
-results/
-reports/
-docs/
-attention_weight_gene_importance_exp.md
-CLAUDE.md
-
-# ============================================
-# Figure/table generation scripts (manuscript-specific)
-# ============================================
-scripts/generate_figure_*.py
-scripts/generate_table_*.py
-scripts/generate_grn_data_tables.py
-
-# ============================================
-# Large data files (share via Zenodo/HuggingFace)
-# ============================================
-data/tpm_values.csv
-data/ees_sentences.txt
-data/gene_percentiles.csv
-data/external_references/go-basic.obo
-data/external_references/tair.gaf
-data/external_references/goslim_plant.obo
-data/external_references/TAIR10_gene_descriptions.txt
-
-# ============================================
-# Model weights & training outputs (share via HuggingFace)
-# Upload only: output/ees_v2_run_20260122_180210/best_tissue_model.pt + config.json
-# ============================================
-output/
-analysis/
-
-# ============================================
 # Python
-# ============================================
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
+.Python
 *.egg-info/
+.eggs/
 dist/
 build/
-*.egg
-
-# ============================================
-# Jupyter
-# ============================================
 .ipynb_checkpoints/
 
-# ============================================
-# IDE & editor
-# ============================================
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
+# Large inputs. The h5ad sources come from scPlantDB and the SRA; the token
+# corpora rebuild from them with scripts/ plus the released percentile table.
+data/*.h5ad
+data/*_sentences.txt
+data/*_cell_ids.txt
+data/*_sample_ids.txt
+data/cell_metadata*.csv
+data/raw_rebuild/
+data/raw_rebuild_8192/
+data/curve_*/
+data/curve2_*/
+!data/.gitkeep
 
-# ============================================
-# OS
-# ============================================
-.DS_Store
-Thumbs.db
+# The released reference tables are force-added; everything else under data/
+# that matches these stays out.
+data/tpm_values.csv
 
-# ============================================
-# Claude Code
-# ============================================
-.claude/
+# Model outputs and run artifacts
+output/
+analysis_out/
+grn_output/
+celltype_features/
+analysis/
+*.pt
+*.pth
+*.ckpt
+
+# Transfer bundles and local backups
+transfer/
+.pre_loso_backup/
+
+# One-off debugging scratch
+diff2.py
+diff_paths.py
+gpu_report.md
+
+# Logs
+*.log
+nohup.out
+
+# Corpora and per-cell records -- deposited separately, too large for git.
+# pseudobulk_manifest.csv (74 MB) is the record of which cells entered which
+# pseudo-bulk; Supplementary Note 1 needs it and it ships with the corpus.
+data/ees_sentences_*.txt
+data/ees_cell_ids_*.txt
+data/pseudobulk_manifest.csv
+data/combined_quality40_metadata.csv.gz
+
+# Superseded reference tables. Kept out deliberately rather than shipped
+# alongside the released ones: a stale 37-type vocabulary next to the clean
+# 31-type one, or the single-cell percentile table next to the pseudo-bulk
+# one, is the shadowing hazard this repo just finished removing.
+data/celltype_vocab.txt
+data/gene_percentiles.csv
+data/gene_percentiles_5_95.csv
