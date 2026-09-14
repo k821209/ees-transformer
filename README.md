@@ -204,4 +204,4 @@ are tabulated in the paper's supplementary tables.
 
 ## License
 
-[to be set before submission]
+MIT. See [LICENSE](LICENSE).
