@@ -69,26 +69,63 @@ than merely available.
 
 ## Running the single-cell arm
 
+**The defaults in these scripts are development settings, not the settings the
+paper reports.** Two in particular: `build_pseudobulk_ees_v2.py --max_tokens`
+defaults to 2048 where the released corpus used 8192, and
+`mlm_set_recall.py --model_path` still points at a superseded checkpoint. Pass
+the flags below explicitly.
+
 ```bash
-# 1. label cleanup and pseudo-bulk construction
-python scripts/clean_cell_labels.py --h5ad data/combined_quality40.h5ad
-python scripts/build_pseudobulk_ees_v2.py --h5ad data/combined_quality40.h5ad \
-    --pool_k 10 --out_prefix data/pb
+# 1. per-cell EES tokenization of the concatenated h5ad
+python scripts/prepare_ees_data_scrnaseq.py \
+    --h5ad_file data/combined_quality40.h5ad --output_dir data/
 
-# 2. percentile thresholds from the pseudo-bulk distribution itself
-python scripts/compute_gene_percentiles.py --min_pseudobulks 50
+# 2. label cleanup: drop cell-cycle and cell-state labels, merge the one
+#    unambiguous duplicate, keep hierarchical labels within an organ
+python scripts/clean_cell_labels.py \
+    --input_metadata  data/cell_metadata.csv \
+    --input_sentences data/ees_sentences.txt \
+    --input_cell_ids  data/ees_cell_ids.txt \
+    --output_metadata data/cell_metadata_clean.csv \
+    --output_vocab    data/celltype_vocab_clean.txt
 
-# 3. training
-python scripts/train_ees_v2.py \
-    --sentences_file data/pb_sentences.txt \
-    --vocab_file data/ees_vocab.txt \
-    --celltype_vocab_file data/celltype_vocab_clean.txt \
-    --model_size large --num_epochs 100
+# 3. pseudo-bulk construction AND the PB-intrinsic percentile table, one pass.
+#    --use_raw reads integer counts; the .X layer is log-normalized in eight of
+#    the ten source files, and pooling it would make UP/DOWN calls track the
+#    source study rather than the biology.
+python scripts/build_pseudobulk_ees_v2.py \
+    --h5ad data/combined_quality40.h5ad \
+    --clean_metadata data/cell_metadata_clean.csv \
+    --k 10 --lower 5.0 --upper 95.0 \
+    --min_expressing_pbs 50 --max_tokens 8192 --use_raw
 
-# 4. evaluation
-python scripts/eval_classify.py --model_path output/<run>/best_model.pt
-python scripts/mlm_set_recall.py --model_path output/<run>/best_model.pt
+# 4. training, as reported: 100 epochs on 4 GPUs, 2048-token window
+torchrun --nproc_per_node=4 scripts/train_ees_v2.py \
+    --sentences_file    data/ees_sentences_pb.txt \
+    --sample_ids_file   data/ees_cell_ids_pb.txt \
+    --tissue_file       data/cell_metadata_pb.csv \
+    --vocab_file        data/ees_vocab.txt \
+    --tissue_vocab_file data/celltype_vocab_clean.txt \
+    --model_size large --batch_size 20 --max_length 2048 \
+    --num_epochs 100 --learning_rate 1e-4 \
+    --set_completion --set_pos_weight 3390
+
+# 5. evaluation on the held-out split
+python scripts/eval_classify.py \
+    --model_path output/<run>/best_tissue_model.pt \
+    --sentences data/ees_sentences_pb.txt \
+    --cell_ids  data/ees_cell_ids_pb.txt \
+    --metadata  data/cell_metadata_pb.csv \
+    --split test --max_length 2048
+
+python scripts/mlm_set_recall.py \
+    --model_path output/<run>/best_model.pt \
+    --max_length 2048 --n_samples 1500
 ```
+
+The class vocabulary is passed through `--tissue_vocab_file` in both arms; the
+code uses "tissue" as the generic term for the class axis, which is a cell type
+in the single-cell configuration and a tissue in the bulk one.
 
 ### Tokenizing a new dataset
 
@@ -96,6 +133,7 @@ python scripts/mlm_set_recall.py --model_path output/<run>/best_model.pt
 python scripts/ees_tokenize_reference.py \
     --h5ad your_data.h5ad \
     --reference data/gene_percentiles_pb.csv \
+    --vocab data/ees_vocab.txt \
     --out_prefix your_data
 ```
 
@@ -109,12 +147,20 @@ what the model can see.
 ### Leave-one-study-out
 
 ```bash
-python scripts/train_ees_v2.py --holdout_study SRP235541 ...
-python scripts/loso_predict.py --holdout_study SRP235541 --restrict_to_present ...
+python scripts/train_ees_v2.py --holdout_study SRP235541 ...   # as step 4
+python scripts/loso_predict.py \
+    --model_path output/loso_SRP235541/best_tissue_model.pt \
+    --holdout_study SRP235541 --restrict_to_present \
+    --sentences data/ees_sentences_pb.txt \
+    --cell_ids  data/ees_cell_ids_pb.txt \
+    --metadata  data/cell_metadata_pb.csv \
+    --out preds_SRP235541.csv
 ```
 
 With `--holdout_study` unset the split is the original random one, bit for bit,
-so the reported model stays reproducible.
+so the reported model stays reproducible. `scripts/verify_loso.py` checks that a
+fold places exactly the withheld study in the test set and leaks no index into
+training or validation.
 
 ## Running the bulk arm
 
@@ -124,14 +170,14 @@ python scripts/prepare_ees_data_with_tissue.py \
     --output_dir data/ --min_tpm 1.0
 
 python scripts/train_ees_v2.py \
-    --sentences_file data/ees_sentences.txt \
-    --sample_ids_file data/ees_sample_ids.txt \
-    --tissue_file data/arabi_tissues.csv \
-    --vocab_file data/ees_vocab_bulk.txt \
+    --sentences_file    data/ees_sentences.txt \
+    --sample_ids_file   data/ees_sample_ids.txt \
+    --tissue_file       data/arabi_tissues.csv \
+    --vocab_file        data/ees_vocab_bulk.txt \
     --tissue_vocab_file data/tissue_vocab.txt \
     --model_size large --num_epochs 100
 
-python scripts/extract_attention_grn.py --model_dir output/<run> --tissue leaf
+python scripts/extract_attention_grn.py --model_dir output/<run> --tissues leaf
 ```
 
 ## Installation
