@@ -56,7 +56,7 @@ in the same way a vocabulary is, and is applied as a fixed ruler.
 
 | file | what it is |
 |---|---|
-| `data/gene_percentiles_pb.csv` | 36,534 genes × (5th, 95th) percentile of the pseudo-bulk distribution |
+| `data/gene_percentiles_pb.csv` | 53,678 gene rows; 36,534 carry a (5th, 95th) percentile pair, the rest were expressed in fewer than 50 pseudo-bulks and emit no token |
 | `data/ees_vocab.txt` | 63,121 single-cell tokens |
 | `data/ees_vocab_bulk.txt` | 46,728 bulk tokens |
 | `data/celltype_vocab_clean.txt` | the 31 cell types |
