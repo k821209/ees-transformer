@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from src.data.text_io import open_text
 _STUDY = re.compile(r"^PB_.+_([A-Z]{3}\d+(?:_\d+)?)_\d+$")
 
 
@@ -66,11 +67,11 @@ def main():
     model.eval()
 
     lab = {}
-    with open(a.metadata, newline="") as fh:
+    with open_text(a.metadata, newline="") as fh:
         rd = csv.reader(fh); next(rd)
         for r in rd:
             lab[r[0]] = r[1]
-    ids = [l.strip() for l in open(a.cell_ids)]
+    ids = [l.strip() for l in open_text(a.cell_ids)]
 
     def shared_pooled(ii, am):
         """Run the embedding and the four shared layers, then mean-pool.
@@ -115,7 +116,7 @@ def main():
             Y.append(l); S.append(sid)
         batch.clear(); meta.clear()
 
-    with open(a.sentences) as fh:
+    with open_text(a.sentences) as fh:
         for i, line in enumerate(fh):
             sid = ids[i]
             m = _STUDY.match(sid)

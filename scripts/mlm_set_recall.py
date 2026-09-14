@@ -38,6 +38,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from src.data.text_io import open_text
 
 
 def parse_args():
@@ -78,7 +79,7 @@ def main():
     model.eval()
     print(f"checkpoint epoch {ck.get('epoch')} on {dev}", flush=True)
 
-    ids = [l.strip() for l in open(a.cell_ids)]
+    ids = [l.strip() for l in open_text(a.cell_ids)]
     n = len(ids)
     n_tr, n_va = int(n * 0.8), int(n * 0.1)
     g = torch.Generator().manual_seed(a.seed)
@@ -87,7 +88,7 @@ def main():
     val_idx, train_idx = set(va.indices), set(tr.indices)
 
     lab = {}
-    with open(a.metadata, newline="") as fh:
+    with open_text(a.metadata, newline="") as fh:
         rd = csv.reader(fh); next(rd)
         for r in rd:
             lab[r[0]] = r[1]
@@ -95,7 +96,7 @@ def main():
     # marginal token frequency, estimated on training pseudo-bulks
     freq = np.zeros(V, dtype=np.float64)
     val_sents, seen_tr = [], 0
-    with open(a.sentences) as fh:
+    with open_text(a.sentences) as fh:
         for i, line in enumerate(fh):
             if i in train_idx and seen_tr < a.freq_samples:
                 for t in line.split():

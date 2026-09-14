@@ -17,6 +17,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import numpy as np
+from .text_io import open_text
 
 
 class EESTokenizerWithTissue:
@@ -164,7 +165,7 @@ class EESDatasetWithTissue(Dataset):
         # dropping it here is what made LOSO impossible to express.
         self.sample_ids = []
 
-        with open(sentences_file, 'r') as f_sent, open(sample_ids_file, 'r') as f_ids:
+        with open_text(sentences_file) as f_sent, open_text(sample_ids_file) as f_ids:
             for sentence_line, id_line in zip(f_sent, f_ids):
                 tokens = sentence_line.strip().split()
                 sample_id = id_line.strip()

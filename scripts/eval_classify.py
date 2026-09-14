@@ -42,6 +42,7 @@ a = ap.parse_args()
 
 from src.data.ees_dataset_tissue import EESTokenizerWithTissue
 from src.model.ees_transformer_v2 import create_ees_v2_model
+from src.data.text_io import open_text
 
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 tok = EESTokenizerWithTissue(a.vocab, a.celltype_vocab)
@@ -53,7 +54,7 @@ model = create_ees_v2_model(vocab_size=cfg["vocab_size"], num_tissues=cfg["num_t
 model.load_state_dict(ck["model_state_dict"])
 print(f"checkpoint epoch {ck.get('epoch')} on {dev}, split={a.split}", flush=True)
 
-n = sum(1 for _ in open(a.cell_ids))
+n = sum(1 for _ in open_text(a.cell_ids))
 n_tr, n_va = int(n * 0.8), int(n * 0.1)
 g = torch.Generator().manual_seed(a.seed)
 tr, va, te = torch.utils.data.random_split(range(n), [n_tr, n_va, n - n_tr - n_va], generator=g)
@@ -61,14 +62,14 @@ want = {"train": set(tr.indices), "val": set(va.indices),
         "test": set(te.indices), "all": set(range(n))}[a.split]
 
 lab = {}
-with open(a.metadata, newline="") as fh:
+with open_text(a.metadata, newline="") as fh:
     rd = csv.reader(fh); next(rd)
     for r in rd:
         lab[r[0]] = r[1]
-ids = [l.strip() for l in open(a.cell_ids)]
+ids = [l.strip() for l in open_text(a.cell_ids)]
 
 items = []
-with open(a.sentences) as fh:
+with open_text(a.sentences) as fh:
     for i, line in enumerate(fh):
         if i not in want:
             continue
