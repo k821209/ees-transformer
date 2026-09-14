@@ -76,7 +76,7 @@ python scripts/train_ees_v2.py \
     --sentences_file data/ees_sentences.txt \
     --sample_ids_file data/ees_sample_ids.txt \
     --tissue_file data/arabi_tissues.csv \
-    --vocab_file data/ees_vocab.txt \
+    --vocab_file data/ees_vocab_bulk.txt \
     --tissue_vocab_file data/tissue_vocab.txt \
     --output_dir ./output \
     --model_size large \

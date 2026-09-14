@@ -54,7 +54,7 @@ def analyze_per_tissue_accuracy(
         sentences_file=f'{data_dir}/ees_sentences.txt',
         sample_ids_file=f'{data_dir}/ees_sample_ids.txt',
         tissue_file=f'{data_dir}/arabi_tissues.csv',
-        vocab_file=f'{data_dir}/ees_vocab.txt',
+        vocab_file=f'{data_dir}/ees_vocab_bulk.txt',
         tissue_vocab_file=f'{data_dir}/tissue_vocab.txt',
         batch_size=batch_size,
         max_length=max_length,

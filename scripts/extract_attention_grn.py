@@ -31,7 +31,7 @@ def load_model_and_tokenizer(model_dir: str, device: str = 'cpu'):
 
     # Load tokenizer
     tokenizer = EESTokenizerWithTissue(
-        vocab_file='data/ees_vocab.txt',
+        vocab_file="data/ees_vocab_bulk.txt",
         tissue_vocab_file='data/tissue_vocab.txt'
     )
 

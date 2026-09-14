@@ -554,7 +554,7 @@ def main():
         help='Path to tissue labels file'
     )
     parser.add_argument(
-        '--vocab_file', type=str, default='data/ees_vocab.txt',
+        '--vocab_file', type=str, default="data/ees_vocab_bulk.txt",
         help='Path to vocabulary file'
     )
     parser.add_argument(
